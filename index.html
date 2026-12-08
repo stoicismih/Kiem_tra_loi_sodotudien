@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Soát sơ đồ điện</title>
+<meta name="claude:search" content="Công cụ demo kiểm tra lỗi sơ đồ điện một sợi từ file DXF. Người dùng chọn file, xem cảnh báo, bảng thống kê vật tư, bấm đúng hoặc báo nhầm, và cho người huấn luyện ảo dạy bộ lọc.">
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#17201c;--mute:#5d6a64;--line:#d7dcd6;--acc:#0b6e4f;--bad:#b3401f}
+@media(prefers-color-scheme:dark){:root{--bg:#121614;--card:#1b211e;--ink:#e8ede9;--mute:#9aa8a1;--line:#303a35;--acc:#4cc79b;--bad:#f08a66}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:auto;padding:16px}
+h1{font-size:22px;margin:4px 0}h2{font-size:16px;margin:0 0 8px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-top:12px}
+p{margin:6px 0}.m{color:var(--mute);font-size:13px}
+button{font:inherit;padding:7px 12px;border-radius:7px;border:1px solid var(--line);background:transparent;color:var(--ink);cursor:pointer}
+button.on{background:var(--acc);border-color:var(--acc);color:var(--card)}
+table{width:100%;border-collapse:collapse}td{padding:5px 0;border-bottom:1px solid var(--line)}td+td{text-align:right}
+.w{border-top:1px solid var(--line);padding:10px 0}.w b{color:var(--bad)}
+.w div:last-child{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+input[type=file]{max-width:100%}
+</style>
+</head>
+<body>
+<main>
+<h1>Soát sơ đồ điện</h1>
+<p class="m">Bản demo cho sơ đồ một sợi dạng DXF. Chỉ hỗ trợ rà soát, không thay người duyệt bản vẽ.</p>
+<section>
+<h2>1. Chọn bản vẽ</h2>
+<input type="file" id="file" accept=".dxf,.dwg">
+<p class="m">Đọc được DXF (ASCII) và DWG. DWG cần máy đã cài ODA File Converter. File được xử lý ngay trên máy bạn.</p>
+<p id="status"></p>
+</section>
+<section>
+<h2>2. Cảnh báo</h2>
+<div id="warn" class="m">Chưa có bản vẽ.</div>
+</section>
+<section>
+<h2>3. Vật tư đếm được</h2>
+<div id="mat" class="m">Chưa có bản vẽ.</div>
+<p><button id="copy" hidden>Chép để dán vào Excel</button> <span id="copied" class="m"></span></p>
+<p class="m">Đếm theo block trên bản vẽ. Chưa tính chiều dài cáp và phụ kiện không vẽ.</p>
+</section>
+<section>
+<h2>4. Người huấn luyện ảo</h2>
+<p>Dạy bộ lọc AI nhỏ đoán cảnh báo nào đáng xem, bằng tình huống giả lập.</p>
+<p><button id="train">Huấn luyện thêm 1 vòng</button> <button id="reset">Xoá phần huấn luyện ảo</button></p>
+<p id="score"></p>
+<svg id="chart" viewBox="0 0 300 70" width="100%" role="img" aria-label="Điểm qua các vòng"><polyline fill="none" stroke="var(--acc)" stroke-width="2"/></svg>
+<p class="m">Điểm là mức giống ý kiến của người huấn luyện ảo (quy ước do người viết demo đặt ra), không phải độ chính xác trên bản vẽ thật. Bộ lọc chỉ xếp hạng cảnh báo, không tự nghĩ ra kiểu lỗi mới.</p>
+<p class="m" id="store"></p>
+</section>
+</main>
+<script>
+// ---- Đọc DXF (ASCII) và kiểm tra sơ đồ một sợi ----
+function clean(t){
+  return t.replace(/\\U\+([0-9A-Fa-f]{4})/g,(m,h)=>String.fromCharCode(parseInt(h,16)))
+    .replace(/\\P/g,' ').replace(/\\[ACFHQTWfpc][^;\\]*;/g,'').replace(/\\[LlOoKk]|[{}]/g,'')
+    .replace(/%%[uUoO]/g,'').trim();
+}
+function parseDXF(s){
+  const L=s.split(/\r?\n/), texts=[], inserts=[];
+  let sec=null, ent=null, ins=null;
+  const flush=()=>{
+    if(!ent) return;
+    const {t,g}=ent; ent=null;
+    if(t==='INSERT'){ ins={name:g[2]||'',x:+g[10],y:+g[20],att:{}}; inserts.push(ins); return; }
+    if(t==='TEXT'||t==='ATTRIB'||t==='MTEXT'){
+      const v=clean((g[3]||'')+(g[1]||''));
+      if(t==='ATTRIB'&&ins) ins.att[g[2]]=v;
+      if(v) texts.push({x:+g[10],y:+g[20],h:+g[40]||0.12,v});
+    }
+  };
+  for(let i=0;i+1<L.length;i+=2){
+    const c=parseInt(L[i],10), v=L[i+1];
+    if(c===0){
+      flush();
+      if(v==='ENDSEC') sec=null;
+      else if(v==='SECTION') sec='?';
+      else if(sec==='ENTITIES') ent={t:v,g:{}};
+    } else if(c===2&&sec==='?') sec=v;
+    else if(ent){ ent.g[c]=c===3&&ent.g[3]?ent.g[3]+v:v; }
+  }
+  flush();
+  return {texts,inserts};
+}
+const kw=s=>{const m=/([\d.]+)\s*kW/i.exec(s||'');return m?+m[1]:null;};
+const norm=s=>s.toUpperCase().replace(/^SMDB-/,'').replace(/\s+/g,'');
+function analyse({texts,inserts}){
+  // Mọi khoảng cách tính theo chiều cao chữ, để không phụ thuộc đơn vị bản vẽ
+  const tcl=texts.filter(t=>/^TCL\s*=/i.test(t.v));
+  const u=tcl.length?tcl.map(t=>t.h).sort()[0]/0.12:1;
+  const panels=tcl.map(t=>{
+    const names=texts.filter(o=>Math.abs(o.x-t.x)<0.05*u&&o.y>t.y&&o.y-t.y<0.65*u).sort((a,b)=>b.y-a.y);
+    return {x:t.x,y:t.y,tcl:kw(t.v),name:names.map(n=>n.v).join('')||'(không tên)',loads:[]};
+  });
+  let lost=0;
+  for(const i of inserts){
+    if(!('LOAD' in i.att)) continue;
+    let c=panels.filter(p=>p.x<=i.x+0.3*u&&i.y>p.y&&i.y-p.y<7*u);
+    if(!c.length){lost++;continue;}
+    const row=Math.min(...c.map(p=>i.y-p.y));
+    const p=c.filter(p=>i.y-p.y<row+1.5*u).sort((a,b)=>b.x-a.x)[0];
+    let name=i.att.DB||i.att.NAME||i.att.SMDB||'';
+    if(!name) name=texts.filter(t=>Math.abs(t.x-i.x)<0.4*u&&t.y>i.y&&t.y-i.y<0.8*u&&kw(t.v)===null)
+      .sort((a,b)=>b.y-a.y).map(t=>t.v).join(' ');
+    p.loads.push({name,kw:kw(i.att.LOAD),x:i.x});
+  }
+  const warn=[];
+  const add=(rule,where,msg,rel=0,small=0)=>warn.push({rule,where,msg,rel,small});
+  const f=n=>+n.toFixed(2);
+  const diffFeat=(d,base)=>[Math.min(Math.abs(d)/(base||1)*20,1), Math.abs(d)<0.15?1:0];
+  for(const p of panels){
+    const sum=f(p.loads.reduce((a,l)=>a+(l.kw||0),0)), d=f(sum-p.tcl);
+    if(Math.abs(d)>0.005) add('tcl',p.name,`Ghi TCL=${p.tcl} kW nhưng cộng ${p.loads.length} nhánh được ${sum} kW (lệch ${d} kW)`,...diffFeat(d,p.tcl));
+    const seen={};
+    for(const l of p.loads){
+      if(!l.name) add('noname',p.name,`Có nhánh ${l.kw??'?'} kW không ghi tên`);
+      else seen[l.name]=(seen[l.name]||0)+1;
+      const child=panels.find(q=>q!==p&&l.name&&norm(q.name)===norm(l.name));
+      if(child&&l.kw!==null&&Math.abs(child.tcl-l.kw)>0.005)
+        add('feed',p.name,`Lộ cấp ${l.name} ghi ${l.kw} kW, tủ nhận ghi TCL=${child.tcl} kW`,...diffFeat(child.tcl-l.kw,child.tcl));
+    }
+    for(const [n,k] of Object.entries(seen)) if(k>1) add('dupBranch',p.name,`${k} nhánh cùng tên “${n}”`);
+  }
+  const byName={};
+  for(const p of panels)(byName[p.name]=byName[p.name]||[]).push(p);
+  for(const [n,l] of Object.entries(byName)) if(l.length>1)
+    add('dupPanel',n,`${l.length} tủ cùng tên, TCL lần lượt ${l.map(p=>p.tcl).join(' và ')} kW`);
+  const mat={};
+  const count=k=>mat[k]=(mat[k]||0)+1;
+  for(const i of inserts){
+    const vals=Object.values(i.att);
+    const amp=vals.find(v=>/^\d+\s*A\b/i.test(v)), ka=vals.find(v=>/\d+\s*kA/i.test(v)), n=i.name.toUpperCase();
+    if(n.startsWith('MCCB')){
+      count(`MCCB ${amp||'?'} ${ka||'?'}`);
+      const spare=texts.some(t=>/^(SPACE|SPARE)$/i.test(t.v)&&Math.abs(t.x-i.x)<0.5*u&&Math.abs(t.y-i.y)<0.8*u);
+      if((!amp||!ka)&&!spare) add('breaker','Bản vẽ',`Một MCCB thiếu ${[!amp&&"dòng định mức",!ka&&"dòng cắt kA"].filter(Boolean).join(" và ")} (toạ độ ${i.x.toFixed(1)}, ${i.y.toFixed(1)})`);
+    } else if(n.startsWith('ISOLATOR')) count(`Isolator ${amp||''}`.trim());
+    else if(n==='ELCB') count(`ELCB ${i.att.LEAKAGECURRENT||'?'}`);
+    else if(n==='CABLE_GLAND') count('Cable gland');
+    else if(n.startsWith('AMMETER')) count('Ampe kế');
+    else if(n==='PHASE_INDICATOR') count('Đèn báo pha');
+  }
+  return {panels,warn,mat,lost};
+}
+if(typeof module!=='undefined') module.exports={parseDXF,analyse};
+
+const $=id=>document.getElementById(id);
+const RULES=['tcl','feed','dupPanel','dupBranch','noname','breaker'];
+const NAMES={tcl:'Sai tổng tải',feed:'Lệch tủ nguồn và tủ nhận',dupPanel:'Trùng tên tủ',dupBranch:'Trùng tên nhánh',noname:'Thiếu tên nhánh',breaker:'MCCB thiếu thông số'};
+// Bộ lọc: hồi quy logistic
+const feats=w=>[...RULES.map(r=>w.rule===r?1:0),w.rel||0,w.small||0];
+const predict=(m,w)=>1/(1+Math.exp(-feats(w).reduce((a,x,i)=>a+x*m[i],0)));
+function learn(m,w,y,lr){const e=y-predict(m,w);feats(w).forEach((x,i)=>m[i]+=lr*e*x);}
+// Người huấn luyện ảo
+function rng(seed){return()=>(seed=(seed*16807)%2147483647)/2147483647;}
+function lesson(r){
+  const rule=RULES[Math.floor(r()*RULES.length)], w={rule,rel:0,small:0};
+  let p={dupPanel:.95,dupBranch:.15,noname:.75,breaker:.9}[rule];
+  if(rule==='tcl'||rule==='feed'){const small=r()<.35;w.small=small?1:0;w.rel=small?r()*.05:.05+r()*.95;p=small?.1:.95;}
+  return [w,r()<p?1:0];
+}
+const test=(()=>{const r=rng(99);return Array.from({length:600},()=>lesson(r));})();
+let rounds=0, votes={}, result=null, db=null, uid=null;
+const read=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d;}catch{return d;}};
+const save=(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v));}catch{}};
+rounds=read('rounds',0); votes=read('votes',{});
+function model(n){
+  const m=new Array(RULES.length+2).fill(0), r=rng(5);
+  for(let i=0;i<n*20;i++){const[w,y]=lesson(r);learn(m,w,y,.25);}
+  for(let k=0;k<3;k++)for(const v of Object.values(votes))if(v&&RULES.includes(v.rule))learn(m,v,v.ok?1:0,.4);
+  return m;
+}
+const score=m=>Math.round(100*test.filter(([w,y])=>(predict(m,w)>=.5?1:0)===y).length/test.length);
+function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e;}
+const hash=s=>{let h=0;for(const c of s)h=(h*31+c.charCodeAt(0))|0;return (h>>>0).toString(36);};
+const voteId=w=>(uid||'me')+'_'+hash(w.rule+w.where+w.msg);
+function render(){
+  const m=model(rounds), pts=Array.from({length:Math.min(rounds,30)+1},(_,i)=>score(model(Math.round(i*rounds/Math.min(rounds,30)||0))));
+  $('score').textContent=`Đã học ${rounds} vòng và ${Object.keys(votes).length} phản hồi. Điểm: ${pts[pts.length-1]}/100`;
+  $('chart').firstElementChild.setAttribute('points',pts.map((s,i)=>`${pts.length>1?i*300/(pts.length-1):0},${68-s*.66}`).join(' '));
+  if(!result)return;
+  const box=$('warn');box.textContent='';box.className='';
+  if(!result.warn.length)box.append(el('p','Không thấy lỗi theo các quy tắc hiện có. Điều này chưa có nghĩa là bản vẽ đúng.'));
+  for(const w of [...result.warn].sort((a,b)=>predict(m,b)-predict(m,a))){
+    const d=el('div',undefined,'w'), head=el('div'), foot=el('div'), id=voteId(w);
+    head.append(el('b',NAMES[w.rule]),document.createTextNode(' · '+w.where));
+    for(const [label,ok] of [['Đúng',true],['Báo nhầm',false]]){
+      const b=el('button',label,votes[id]&&votes[id].ok===ok?'on':'');
+      b.onclick=()=>{const v={rule:w.rule,rel:w.rel,small:w.small,ok};votes[id]=v;save('votes',votes);render();
+        if(db)db.doc('feedback/'+id).set(v).catch(()=>{$('store').textContent='Không ghi được vào kho chung; phản hồi chỉ lưu trên máy này.';});};
+      foot.append(b);
+    }
+    foot.append(el('span',rounds||Object.keys(votes).length?`AI đoán đáng xem: ${Math.round(predict(m,w)*100)}%`:'AI chưa được huấn luyện','m'));
+    d.append(head,el('div',w.msg),foot);box.append(d);
+  }
+}
+function renderMat(){
+  const t=el('table'), rows=Object.entries(result.mat).sort();
+  for(const [k,n] of rows){const tr=el('tr');tr.append(el('td',k),el('td',String(n)));t.append(tr);}
+  $('mat').textContent='';$('mat').className='';$('mat').append(rows.length?t:el('p','Không nhận ra block vật tư nào.'));
+  $('copy').hidden=!rows.length;
+  $('copy').onclick=()=>navigator.clipboard.writeText(rows.map(r=>r.join('\t')).join('\n'))
+    .then(()=>$('copied').textContent='Đã chép',()=>$('copied').textContent='Trình duyệt không cho chép');
+}
+$('file').onchange=async e=>{
+  const f=e.target.files[0];if(!f)return;
+  const fail=t=>{result=null;$('status').textContent=t;$('warn').textContent=$('mat').textContent='Chưa có bản vẽ.';$('copy').hidden=true;};
+  let buf=await f.arrayBuffer(), head=new TextDecoder().decode(buf.slice(0,22));
+  if(/^AC10/.test(head)){
+    $('status').textContent='Đang chuyển DWG sang DXF…';
+    try{const r=await fetch('/dwg',{method:'POST',headers:{'X-App':'1'},body:buf});
+      if(!r.ok)return fail(await r.text()||'Không chuyển được DWG.');
+      buf=await r.arrayBuffer();head='';}
+    catch{return fail('Mất kết nối với app. Hãy mở lại app.');}
+  }
+  if(head.startsWith('AutoCAD Binary DXF'))return fail('Đây là DXF nhị phân. Hãy lưu lại dạng DXF ASCII.');
+  let s;try{s=new TextDecoder('utf-8',{fatal:true}).decode(buf);}catch{s=new TextDecoder('windows-1258').decode(buf);}
+  result=analyse(parseDXF(s));
+  if(!result.panels.length&&!Object.keys(result.mat).length)return fail('Không nhận ra tủ hay vật tư nào. Demo mới hiểu kiểu sơ đồ có block và dòng “TCL=… kW”.');
+  const n=result.panels.reduce((a,p)=>a+p.loads.length,0);
+  $('status').textContent=`${f.name}: ${result.panels.length} tủ, ${n} nhánh tải, ${result.warn.length} cảnh báo`+(result.lost?`, ${result.lost} nhánh chưa xếp được vào tủ nào`:'')+'.';
+  render();renderMat();
+};
+$('train').onclick=()=>{rounds++;save('rounds',rounds);render();};
+$('reset').onclick=()=>{rounds=0;save('rounds',0);render();};
+$('store').textContent='Phản hồi đang lưu trên máy này.';
+render();
+(async()=>{
+  if(!window.claude)return;
+  const d=await claude.use('db'), user=await claude.use('user');
+  if(!d||!user)return;
+  uid=await user.id();db=d;
+  $('store').textContent='Phản hồi được gom vào kho chung của demo (chỉ lưu loại cảnh báo và đúng/sai, không lưu bản vẽ).';
+  db.collection('feedback').onSnapshot(s=>{s.docs.forEach(x=>votes[x.id]=x.data());render();},()=>{});
+  render();
+})();
+</script>
+</body>
+</html>
